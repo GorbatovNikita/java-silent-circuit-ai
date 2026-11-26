@@ -38,20 +38,8 @@ public class TranscriptionViewModel extends AndroidViewModel {
         return repository.getTranscriptionById(id);
     }
 
-    public void insert(
-            Transcription transcription,
-            TranscriptionRepository.InsertCallback callback
-    ) {
-
-        repository.insert(transcription, transcriptionId -> {
-
-            new Handler(Looper.getMainLooper()).post(() -> {
-
-                if (callback != null) {
-                    callback.onInsertComplete(transcriptionId);
-                }
-            });
-        });
+    public void insert(Transcription transcription) {
+        repository.insert(transcription);
     }
 
     public void update(Transcription transcription) {

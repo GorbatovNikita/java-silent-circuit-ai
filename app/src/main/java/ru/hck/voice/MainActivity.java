@@ -1,189 +1,645 @@
 package ru.hck.voice;
 
-import android.app.Activity;
+import android.Manifest;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
 import android.provider.OpenableColumns;
+
+import ru.hck.voice.Settings;
+import android.text.InputType;
+import android.view.Gravity;
 import android.view.View;
-import android.widget.Button;
-import android.widget.ProgressBar;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.activity.ComponentActivity;
+import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
-import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.ContextCompat;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
+import androidx.lifecycle.ViewModelProvider;
 
-import com.chaquo.python.PyObject;
-import com.chaquo.python.Python;
-import com.chaquo.python.android.AndroidPlatform;
 
 import java.io.File;
-import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 
-public class MainActivity extends AppCompatActivity {
+import ru.hck.voice.R;
+import ru.hck.voice.database.entity.Segment;
+import ru.hck.voice.database.entity.Task;
+import ru.hck.voice.database.entity.Transcription;
+import ru.hck.voice.json.Converter;
+import ru.hck.voice.repository.ModelRepository;
+import ru.hck.voice.repository.SegmentRepository;
+import ru.hck.voice.repository.TaskRepository;
+import ru.hck.voice.repository.TranscriptionRepository;
+import ru.hck.voice.service.RecordingService;
+import ru.hck.voice.service.TranscriptionService;
+import ru.hck.voice.ui.BaseScreen;
+import ru.hck.voice.ui.DetailScreen;
+import ru.hck.voice.ui.LibraryScreen;
+import ru.hck.voice.ui.RecordScreen;
+import ru.hck.voice.ui.SettingsScreen;
+import ru.hck.voice.ui.TasksScreen;
+import ru.hck.voice.ui.Ui;
+import ru.hck.voice.ui.themes.Palette;
+import ru.hck.voice.utils.AudioDecoder;
+import ru.hck.voice.utils.NoteBuilder;
+import ru.hck.voice.utils.PdfExporter;
+import ru.hck.voice.viewmodel.TranscriptionViewModel;
 
-    private Button btnSelectFile;
-    private TextView tvStatus;
-    private TextView tvResult;
-    private ProgressBar progressBar;
+/**
+ * Оболочка приложения: четыре раздела с нижней навигацией и экран записи поверх них.
+ * Здесь же всё, что требует системных окон: права, выбор файлов, сохранение PDF и markdown.
+ */
+public class MainActivity extends ComponentActivity {
+    private static final int TAB_RECORD = 0;
+    private static final int TAB_LIBRARY = 1;
+    private static final int TAB_TASKS = 2;
+    private static final int TAB_SETTINGS = 3;
+    private static final int EXPORT_PDF = 0;
+    private static final int EXPORT_MARKDOWN = 1;
+    private static final int EXPORT_JSON = 2;
 
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private volatile boolean pipelineReady = false;
+    private static final String[] TAB_LABELS = {"Запись", "Записи", "Задачи", "Настройки"};
+    private static final int[] TAB_ICONS = {R.drawable.ic_mic, R.drawable.ic_list, R.drawable.ic_tasks,
+            R.drawable.ic_settings};
 
-    // Пути к моделям в assets
-    private static final String MODELS_DIR = "models";
-    private static final String SHERPA_RU_DIR = MODELS_DIR + "/sherpa-ru";
-    private static final String SILERO_VAD_PATH = MODELS_DIR + "/silero_vad.onnx";
-    private static final String WESPEAKER_PATH = MODELS_DIR + "/wespeaker.onnx";
+    private Settings settings;
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
 
-    private ActivityResultLauncher<Intent> pickFileLauncher;
+    private BaseScreen[] screens;
+    private RecordScreen recordScreen;
+    private DetailScreen detail;
+    private int tab = -1;
+    private boolean imeShown = false;
 
-    @Override
-    protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
-        setContentView(R.layout.activity_main);
+    private LinearLayout root;
+    private FrameLayout contentFrame;
+    private FrameLayout detailFrame;
+    private LinearLayout navBar;
+    private LinearLayout navRow;
+    private FrameLayout[] navPills;
+    private ImageView[] navIcons;
+    private TextView[] navLabels;
+    private OnBackPressedCallback backCallback;
 
-        btnSelectFile = findViewById(R.id.btnSelectFile);
-        tvStatus = findViewById(R.id.tvStatus);
-        tvResult = findViewById(R.id.tvResult);
-        progressBar = findViewById(R.id.progressBar);
+    //ViewModels
+    private TranscriptionViewModel transcriptionViewModel;
 
-        // Регистрация launcher'а для выбора файла
-        pickFileLauncher = registerForActivityResult(
-                new ActivityResultContracts.StartActivityForResult(),
-                result -> {
-                    if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
-                        Uri uri = result.getData().getData();
-                        if (uri != null) {
-                            handlePickedFile(uri);
-                        }
+    private TranscriptionRepository transcriptionRepository;
+    private TaskRepository taskRepository;
+    private SegmentRepository segmentRepository;
+
+
+    private Runnable afterPermission;
+    private long exportTarget = -1;
+
+    private final ActivityResultLauncher<String[]> permissionLauncher =
+            registerForActivityResult(new ActivityResultContracts.RequestMultiplePermissions(), result -> {
+                Runnable next = afterPermission;
+                afterPermission = null;
+                if (Boolean.TRUE.equals(result.get(Manifest.permission.RECORD_AUDIO))) {
+                    if (next != null) next.run();
+                } else {
+                    toast("Для записи нужен доступ к микрофону");
+                }
+            });
+    private final ActivityResultLauncher<String> notificationLauncher =
+            registerForActivityResult(new ActivityResultContracts.RequestPermission(), granted -> { });
+    private final ActivityResultLauncher<String[]> importLauncher =
+            registerForActivityResult(new ActivityResultContracts.OpenMultipleDocuments(), this::importFiles);
+    private final ActivityResultLauncher<String> pdfLauncher =
+            registerForActivityResult(new ActivityResultContracts.CreateDocument("application/pdf"),
+                    uri -> writeExport(uri, EXPORT_PDF));
+    private final ActivityResultLauncher<String> markdownLauncher =
+            registerForActivityResult(new ActivityResultContracts.CreateDocument("text/markdown"),
+                    uri -> writeExport(uri, EXPORT_MARKDOWN));
+    private final ActivityResultLauncher<String> jsonLauncher =
+            registerForActivityResult(new ActivityResultContracts.CreateDocument("application/json"),
+                    uri -> writeExport(uri, EXPORT_JSON));
+
+    // ---- создание -----------------------------------------------------------------------------
+
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        settings = new Settings(this);
+
+        initViewModels();
+
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        new WindowInsetsControllerCompat(getWindow(), getWindow().getDecorView()).setAppearanceLightStatusBars(false);
+
+        recordScreen = new RecordScreen(this);
+        screens = new BaseScreen[]{recordScreen, new LibraryScreen(this), new TasksScreen(this),
+                new SettingsScreen(this)};
+        buildShell();
+
+        backCallback = new OnBackPressedCallback(false) {
+            @Override public void handleOnBackPressed() {
+                closeDetail();
+            }
+        };
+        getOnBackPressedDispatcher().addCallback(this, backCallback);
+
+        showTab(state == null ? TAB_RECORD : state.getInt("tab", TAB_RECORD));
+        if (state != null) {
+            long open = state.getLong("open", -1);
+            if (open >= 0) openRecording(open);
+        } else {
+            handleIntent(getIntent());
+            offerModelDownload();
+        }
+    }
+
+    private void initViewModels() {
+        transcriptionViewModel = new ViewModelProvider(this)
+                .get(TranscriptionViewModel.class);
+        transcriptionRepository = new TranscriptionRepository(getApplication());
+        taskRepository = new TaskRepository(getApplication());
+        segmentRepository = new SegmentRepository(getApplication());
+    }
+
+    private void buildShell() {
+        root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Palette.BG);
+
+        FrameLayout stack = new FrameLayout(this);
+        contentFrame = new FrameLayout(this);
+        for (BaseScreen screen : screens) {
+            screen.view().setVisibility(View.GONE);
+            contentFrame.addView(screen.view(), new FrameLayout.LayoutParams(-1, -1));
+        }
+        stack.addView(contentFrame, new FrameLayout.LayoutParams(-1, -1));
+        detailFrame = new FrameLayout(this);
+        detailFrame.setVisibility(View.GONE);
+        stack.addView(detailFrame, new FrameLayout.LayoutParams(-1, -1));
+        root.addView(stack, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        navBar = new LinearLayout(this);
+        navBar.setOrientation(LinearLayout.VERTICAL);
+        navBar.setBackgroundColor(Palette.SURFACE);
+        View divider = new View(this);
+        divider.setBackgroundColor(Palette.BORDER);
+        navBar.addView(divider, new LinearLayout.LayoutParams(-1, Math.max(1, Ui.dp(this, 1))));
+        navRow = new LinearLayout(this);
+        navRow.setPadding(Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8));
+        navPills = new FrameLayout[TAB_LABELS.length];
+        navIcons = new ImageView[TAB_LABELS.length];
+        navLabels = new TextView[TAB_LABELS.length];
+        for (int i = 0; i < TAB_LABELS.length; i++) {
+            final int index = i;
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.VERTICAL);
+            item.setGravity(Gravity.CENTER_HORIZONTAL);
+            item.setOnClickListener(v -> {
+                if (detail != null) closeDetail();
+                showTab(index);
+            });
+            FrameLayout pill = new FrameLayout(this);
+            ImageView icon = new ImageView(this);
+            icon.setImageResource(TAB_ICONS[i]);
+            pill.addView(icon, new FrameLayout.LayoutParams(Ui.dp(this, 24), Ui.dp(this, 24), Gravity.CENTER));
+            item.addView(pill, new LinearLayout.LayoutParams(Ui.dp(this, 60), Ui.dp(this, 32)));
+            TextView label = Ui.text(this, TAB_LABELS[i], 11, Palette.MUTED);
+            label.setGravity(Gravity.CENTER);
+            item.addView(label, Ui.margins(Ui.lp(-2, -2), this, 0, 4, 0, 0));
+            navPills[i] = pill;
+            navIcons[i] = icon;
+            navLabels[i] = label;
+            navRow.addView(item, new LinearLayout.LayoutParams(0, -2, 1f));
+        }
+        navBar.addView(navRow);
+        root.addView(navBar, new LinearLayout.LayoutParams(-1, -2));
+
+        ViewCompat.setOnApplyWindowInsetsListener(root, (view, insets) -> {
+            Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+            Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
+            imeShown = ime.bottom > bars.bottom;
+            view.setPadding(bars.left, bars.top, bars.right, imeShown ? ime.bottom : 0);
+            navBar.setPadding(0, 0, 0, imeShown ? 0 : bars.bottom);
+            updateNavVisibility();
+            return WindowInsetsCompat.CONSUMED;
+        });
+        setContentView(root);
+    }
+
+    private void updateNavVisibility() {
+        navBar.setVisibility(detail == null && !imeShown ? View.VISIBLE : View.GONE);
+    }
+
+    private void updateNav() {
+        for (int i = 0; i < TAB_LABELS.length; i++) {
+            boolean selected = i == tab;
+            navPills[i].setBackground(selected ? Ui.box(this, Palette.alpha(Palette.ACCENT, 0x40), 16) : Ui.transparent());
+            navIcons[i].setColorFilter(selected ? Palette.ACCENT_SOFT : Palette.MUTED);
+            navLabels[i].setTextColor(selected ? Palette.TEXT : Palette.MUTED);
+        }
+    }
+
+    // ---- навигация ----------------------------------------------------------------------------
+
+    void showTab(int index) {
+        if (tab >= 0 && detail == null) screens[tab].onHide();
+        tab = index;
+        for (int i = 0; i < screens.length; i++) {
+            screens[i].view().setVisibility(i == index ? View.VISIBLE : View.GONE);
+        }
+        if (detail == null) screens[index].onShow();
+        updateNav();
+    }
+
+    void openRecording(long id) {
+        openRecording(id, -1);
+    }
+
+    /** Открывает запись; focusMs ≥ 0 — подвести список к реплике на этом времени (без запуска звука). */
+    void openRecording(long id, long focusMs) {
+        if (detail != null) {
+            detail.release();
+            detailFrame.removeAllViews();
+            detail = null;
+        } else if (tab >= 0) {
+            screens[tab].onHide();
+        }
+        detail = new DetailScreen(this, id, focusMs);
+        detailFrame.removeAllViews();
+        detailFrame.addView(detail.view(), new FrameLayout.LayoutParams(-1, -1));
+        contentFrame.setVisibility(View.GONE);
+        detailFrame.setVisibility(View.VISIBLE);
+        backCallback.setEnabled(true);
+        updateNavVisibility();
+    }
+
+    public void openLatestRecording() {
+        transcriptionViewModel.getAllTranscriptions().observe(
+                this, transcriptions ->
+                {
+                    if(!transcriptions.isEmpty())
+                    {
+                        openRecording(transcriptions.get(transcriptions.toArray().length).id);
                     }
+
                 }
         );
-
-        btnSelectFile.setEnabled(false);
-        btnSelectFile.setOnClickListener(v -> openFilePicker());
-
-        // Инициализация Python и прогрев пайплайна в фоне
-        executor.execute(() -> {
-            try {
-                if (!Python.isStarted()) {
-                    Python.start(new AndroidPlatform(MainActivity.this));
-                }
-                Python py = Python.getInstance();
-                PyObject module = py.getModule("pipeline_bridge");
-
-                // Вызываем Python-функцию warmup, которая создаёт пайплайн
-                // и загружает модели в память
-                module.callAttr("warmup", SHERPA_RU_DIR, SILERO_VAD_PATH, WESPEAKER_PATH);
-
-                pipelineReady = true;
-                mainHandler.post(() -> {
-                    tvStatus.setText("Модели загружены. Выберите WAV-файл.");
-                    btnSelectFile.setEnabled(true);
-                });
-            } catch (Exception e) {
-                mainHandler.post(() ->
-                        tvStatus.setText("Ошибка загрузки моделей: " + e.getMessage()));
-            }
-        });
     }
 
-    private void openFilePicker() {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("audio/*");
-        pickFileLauncher.launch(intent);
+    public void closeDetail() {
+        if (detail == null) return;
+        detail.release();
+        detailFrame.removeAllViews();
+        detail = null;
+        detailFrame.setVisibility(View.GONE);
+        contentFrame.setVisibility(View.VISIBLE);
+        backCallback.setEnabled(false);
+        updateNavVisibility();
+        if (tab >= 0) screens[tab].onShow();
     }
 
-    private void handlePickedFile(Uri uri) {
-        if (!pipelineReady) {
-            Toast.makeText(this, "Модели ещё загружаются", Toast.LENGTH_SHORT).show();
+    private void handleIntent(Intent intent) {
+        if (intent == null) return;
+        long id = intent.getLongExtra(TranscriptionService.EXTRA_OPEN, -1);
+        if (id >= 0) {
+            intent.removeExtra(TranscriptionService.EXTRA_OPEN);
+            openRecording(id);
+        }
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIntent(intent);
+    }
+
+    // ---- жизненный цикл -----------------------------------------------------------------------
+
+    @Override protected void onStart() {
+        super.onStart();
+        RecordingService.setListener(recordScreen);
+        recordScreen.syncState();
+        if (detail != null) detail.onDataChanged(-1);
+        else if (tab >= 0) screens[tab].onDataChanged(-1);
+    }
+
+    @Override protected void onStop() {
+        RecordingService.setListener(null);
+        if (detail != null) detail.pausePlayer();
+        super.onStop();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putInt("tab", Math.max(0, tab));
+        out.putLong("open", detail != null ? detail.id : -1);
+    }
+
+    @Override protected void onDestroy() {
+        RecordingService.setListener(null);
+        if (detail != null) detail.release();
+        if (screens != null) for (BaseScreen screen : screens) screen.release();
+        io.shutdown();
+        super.onDestroy();
+    }
+
+    // ---- права --------------------------------------------------------------------------------
+
+    /** Выполняет действие, когда есть доступ к микрофону; при необходимости сначала спрашивает его. */
+    public void withRecordPermission(Runnable next) {
+        boolean granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
+        if (granted) {
+            next.run();
             return;
         }
-        btnSelectFile.setEnabled(false);
-        progressBar.setVisibility(View.VISIBLE);
-        tvStatus.setText("Транскрибация…");
-        tvResult.setText("");
+        afterPermission = next;
+        if (Build.VERSION.SDK_INT >= 33) {
+            permissionLauncher.launch(new String[]{Manifest.permission.RECORD_AUDIO,
+                    Manifest.permission.POST_NOTIFICATIONS});
+        } else {
+            permissionLauncher.launch(new String[]{Manifest.permission.RECORD_AUDIO});
+        }
+    }
 
-        executor.execute(() -> {
-            File tempFile = null;
-            try {
-                // 1. Копируем выбранный файл во временный файл,
-                //    чтобы Python мог читать его по обычному пути
-                tempFile = copyUriToTempFile(uri);
+    private void askNotifications() {
+        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this,
+                Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS);
+        }
+    }
 
-                // 2. Вызываем Python-функцию транскрибации
-                Python py = Python.getInstance();
-                PyObject module = py.getModule("pipeline_bridge");
-                String result = module.callAttr("run_file", tempFile.getAbsolutePath()).toString();
+    // ---- модели -------------------------------------------------------------------------------
 
-                // 3. Показываем результат
-                final String finalResult = result;
-                mainHandler.post(() -> {
-                    progressBar.setVisibility(View.GONE);
-                    btnSelectFile.setEnabled(true);
-                    tvStatus.setText("Готово");
-                    tvResult.setText(finalResult);
-                });
-            } catch (Exception e) {
-                mainHandler.post(() -> {
-                    progressBar.setVisibility(View.GONE);
-                    btnSelectFile.setEnabled(true);
-                    tvStatus.setText("Ошибка: " + e.getMessage());
-                });
-            } finally {
-                if (tempFile != null && tempFile.exists()) {
-                    tempFile.delete();
+    private void offerModelDownload() {
+        if (settings.modelsPrompted() || new ModelRepository(this).installed()) return;
+        settings.setModelsPrompted(true);
+        Ui.dialog(this).setTitle("Скачать модели распознавания?")
+                .setMessage("Для расшифровки нужны модели речи и голосов — около 690 МБ. "
+                        + "Они скачиваются один раз, дальше приложение работает без интернета. "
+                        + "Лучше загружать по Wi-Fi.")
+                .setPositiveButton("Скачать", (d, w) -> downloadModels())
+                .setNegativeButton("Позже", null)
+                .show();
+    }
+
+    void downloadModels() {
+        askNotifications();
+        try {
+            TranscriptionService.downloadModels(this);
+        } catch (RuntimeException e) {
+            toast("Не удалось начать загрузку: " + e.getMessage());
+        }
+    }
+
+    public void transcribe(long recordingId) {
+        askNotifications();
+        try {
+            TranscriptionService.enqueue(this, recordingId);
+        } catch (RuntimeException e) {
+            toast("Не удалось запустить расшифровку: " + e.getMessage());
+        }
+    }
+
+    // ---- импорт -------------------------------------------------------------------------------
+
+    public void pickAudio() {
+        importLauncher.launch(new String[]{"audio/*", "video/*", "application/ogg"});
+    }
+
+    private void importFiles(List<Uri> uris) {
+        if (uris == null || uris.isEmpty()) return;
+        io.execute(() -> {
+            int imported = 0;
+            long lastId = -1;
+            String error = null;
+            for (Uri uri : uris) {
+                try {
+                    lastId = importOne(uri);
+                    imported++;
+                } catch (Exception e) {
+                    error = e.getMessage() == null ? "Не удалось импортировать файл" : e.getMessage();
                 }
             }
+            final int count = imported;
+            final long openId = lastId;
+            final String message = error;
+            runOnUiThread(() -> {
+                if (message != null) toast(message);
+                if (count == 1 && uris.size() == 1) openRecording(openId);
+                else if (count > 0) {
+                    if (detail != null) closeDetail();
+                    showTab(TAB_LIBRARY);
+                }
+            });
         });
     }
 
-    private File copyUriToTempFile(Uri uri) throws Exception {
-        String displayName = null;
-        Cursor cursor = getContentResolver().query(
-                uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null);
-        if (cursor != null) {
-            try {
-                if (cursor.moveToFirst()) {
-                    displayName = cursor.getString(0);
-                }
-            } finally {
-                cursor.close();
-            }
+    private long importOne(Uri uri) throws IOException {
+        String name = displayName(uri);
+        File dir = new File(getFilesDir(), "recordings");
+        if (!dir.exists() && !dir.mkdirs()) throw new IOException("Не удалось создать каталог записей");
+        String extension = extensionOf(name);
+        File target = File.createTempFile("import_", extension, dir);
+        try (InputStream in = getContentResolver().openInputStream(uri);
+             OutputStream out = new java.io.FileOutputStream(target)) {
+            if (in == null) throw new IOException("Не удалось открыть «" + name + "»");
+            byte[] buffer = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+        } catch (IOException e) {
+            target.delete();
+            throw e;
         }
-        if (displayName == null) {
-            displayName = "input.wav";
+        long duration = AudioDecoder.durationMs(target.getAbsolutePath());
+        if (duration <= 0) {
+            target.delete();
+            throw new IOException("Не удалось прочитать «" + name + "»: формат не поддерживается");
         }
 
-        File tempFile = new File(getCacheDir(), displayName);
-        try (InputStream input = getContentResolver().openInputStream(uri);
-             FileOutputStream output = new FileOutputStream(tempFile)) {
-            if (input == null) {
-                throw new IllegalStateException("Не удалось открыть файл");
-            }
-            byte[] buffer = new byte[8192];
-            int len;
-            while ((len = input.read(buffer)) > 0) {
-                output.write(buffer, 0, len);
+        Transcription transcription = new Transcription(titleOf(name), target.getAbsolutePath());
+        transcription.durationMs = duration;
+
+        long id = transcriptionRepository.insert(transcription);
+        if (settings.autoTranscribe()) {
+            try {
+                TranscriptionService.enqueue(this, id);
+            } catch (RuntimeException ignored) {
+                // Запись сохранена; расшифровку можно запустить вручную.
             }
         }
-        return tempFile;
+        return id;
     }
 
-    @Override
-    protected void onDestroy() {
-        super.onDestroy();
-        executor.shutdown();
+    private String displayName(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst() && !c.isNull(0)) return c.getString(0);
+        } catch (RuntimeException ignored) {
+            // Имя необязательно: ниже подставляется запасное.
+        }
+        String last = uri.getLastPathSegment();
+        return last == null || last.isEmpty() ? "Импорт" : last;
+    }
+
+    private static String extensionOf(String name) {
+        int dot = name.lastIndexOf('.');
+        if (dot < 0 || name.length() - dot > 8) return ".audio";
+        return name.substring(dot).replaceAll("[^A-Za-z0-9.]", "");
+    }
+
+    private static String titleOf(String name) {
+        int dot = name.lastIndexOf('.');
+        String title = dot > 0 ? name.substring(0, dot) : name;
+        title = title.trim();
+        return title.isEmpty() ? "Импорт" : title;
+    }
+
+    // ---- экспорт ------------------------------------------------------------------------------
+
+    public void exportPdf(long id) {
+        Transcription transcription = transcriptionRepository.getTranscriptionByIdSync(id);
+        if (transcription == null) return;
+        exportTarget = id;
+        pdfLauncher.launch(safeName(transcription.title) + ".pdf");
+    }
+
+    public void exportMarkdown(long id) {
+        Transcription transcription = transcriptionRepository.getTranscriptionByIdSync(id);
+        if (transcription == null) return;
+        exportTarget = id;
+        pdfLauncher.launch(safeName(transcription.title) + ".pdf");
+    }
+
+    public void exportJson(long id) {
+        Transcription transcription = transcriptionRepository.getTranscriptionByIdSync(id);
+        if (transcription == null) return;
+        exportTarget = id;
+        jsonLauncher.launch(safeName(transcription.title) + ".json");
+    }
+
+    private void writeExport(Uri destination, int kind) {
+        final long id = exportTarget;
+        exportTarget = -1;
+        if (destination == null || id < 0) return;
+        final boolean clean = settings.cleanText();
+        io.execute(() -> {
+            String message;
+            try (OutputStream out = getContentResolver().openOutputStream(destination)) {
+                Transcription transcription = transcriptionRepository.getTranscriptionByIdSync(id);
+                if (out == null || transcription == null) throw new IOException("Не удалось создать файл");
+
+                List<Segment> segments = segmentRepository.getByTranscription(transcription.getId());
+                List<Task> tasks = taskRepository.getTasksByTranscription(transcription.getId());
+
+                if (kind == EXPORT_PDF) {
+                    PdfExporter.export(transcription, clean, out);
+                } else if (kind == EXPORT_JSON) {
+                    out.write(NoteBuilder.json(segments).getBytes(StandardCharsets.UTF_8));
+                } else {
+                    out.write(NoteBuilder.markdown(transcription, segments, tasks, clean).getBytes(StandardCharsets.UTF_8));
+                }
+                message = kind == EXPORT_PDF ? "PDF сохранён"
+                        : kind == EXPORT_JSON ? "JSON сохранён" : "Markdown сохранён";
+            } catch (Exception e) {
+                message = "Не удалось сохранить файл" + (e.getMessage() == null ? "" : ": " + e.getMessage());
+            }
+            final String result = message;
+            runOnUiThread(() -> toast(result));
+        });
+    }
+
+    private static String safeName(String title) {
+        String name = title.replaceAll("[\\\\/:*?\"<>|\\n\\r]", "_").trim();
+        if (name.length() > 80) name = name.substring(0, 80).trim();
+        return name.isEmpty() ? "Запись" : name;
+    }
+
+    // ---- изменения записей --------------------------------------------------------------------
+
+    public void rename(long recordingId, String title) {
+        String clean = title == null ? "" : title.trim();
+        if (clean.isEmpty()) {
+            toast("Название не может быть пустым");
+            return;
+        }
+        Transcription transcription = transcriptionRepository.getTranscriptionByIdSync(recordingId);
+        transcription.setTitle(title);
+
+        transcriptionRepository.update(transcription);
+    }
+
+//    void updateSegment(long recordingId, int idx, int speaker, String text) {
+//        io.execute(() -> {
+//            db.updateSegment(recordingId, idx, speaker, text);
+//            db.replaceTasks(recordingId, NoteBuilder.tasks(db.segments(recordingId)));
+//        });
+//    }
+
+    public void confirmDelete(Transcription r) {
+        if (r == null) return;
+        if (r.getStatus().equals("UNFINISHED")) {
+            toast("Дождитесь окончания расшифровки");
+            return;
+        }
+        Ui.dialog(this).setTitle("Удалить запись?")
+                .setMessage("«" + r.title + "» будет удалена вместе с аудио, расшифровкой и задачами.")
+                .setPositiveButton("Удалить", (d, w) -> io.execute(() -> {
+                    String path = r.getAudioPath();
+                    new File(path).delete();
+
+                    transcriptionRepository.delete(r);
+
+                    runOnUiThread(() -> {
+                        if (detail != null && detail.id == r.id) closeDetail();
+                    });
+                }))
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    // ---- диалоги ------------------------------------------------------------------------------
+
+    public void prompt(String title, String initial, String hint, Consumer<String> onOk) {
+        EditText edit = new EditText(this);
+        edit.setText(initial);
+        edit.setHint(hint);
+        edit.setTextColor(Palette.TEXT);
+        edit.setHintTextColor(Palette.MUTED);
+        edit.setTextSize(16);
+        edit.setSingleLine(true);
+        edit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        edit.setBackground(Ui.box(this, Palette.SURFACE_2, 12, Palette.BORDER));
+        edit.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+        edit.setSelection(edit.getText().length());
+        FrameLayout box = new FrameLayout(this);
+        box.setPadding(Ui.dp(this, 20), Ui.dp(this, 8), Ui.dp(this, 20), 0);
+        box.addView(edit, new FrameLayout.LayoutParams(-1, -2));
+        Ui.dialog(this).setTitle(title).setView(box)
+                .setPositiveButton("Сохранить", (d, w) -> onOk.accept(edit.getText().toString()))
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    public void toast(String text) {
+        Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
     }
 }

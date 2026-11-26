@@ -45,20 +45,13 @@ public class TranscriptionRepository {
         return transcriptionDao.getTranscriptionById(id);
     }
 
-    public void insert(
-            Transcription transcription,
-            InsertCallback callback
-    ) {
+    public Transcription getTranscriptionByIdSync(long id) {
+        return transcriptionDao.getTranscriptionByIdSync(id);
+    }
 
-        executorService.execute(() -> {
-
-            long transcriptionId =
-                    transcriptionDao.insert(transcription);
-
-            if (callback != null) {
-                callback.onInsertComplete(transcriptionId);
-            }
-        });
+    public long insert(Transcription transcription)
+    {
+        return transcriptionDao.insert(transcription);
     }
 
     public void update(Transcription transcription) {
@@ -74,6 +67,8 @@ public class TranscriptionRepository {
             transcriptionDao.delete(transcription);
         });
     }
+
+
 
     public void shutdown() {
         executorService.shutdown();

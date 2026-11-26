@@ -29,6 +29,10 @@ public interface TranscriptionDao {
     @Query("select * from transcriptions")
     LiveData<List<Transcription>> getAllTranscriptions();
 
+    @Query("select * from transcriptions where title = :title LIMIT 1")
+    LiveData<Transcription> getTranscriptionsByTitle(String title);
+    //TODO: Реализовать интерфейс
+
     // Методы для Python Bridge
 
     @Query("SELECT * FROM transcriptions WHERE id = :id LIMIT 1")

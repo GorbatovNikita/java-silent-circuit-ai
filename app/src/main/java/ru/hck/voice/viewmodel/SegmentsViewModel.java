@@ -21,7 +21,7 @@ public class SegmentsViewModel extends AndroidViewModel {
         repository = new SegmentRepository(application);
     }
 
-    public LiveData<List<Segment>> getByTranscription(long transcriptionId) {
+    public List<Segment> getByTranscription(long transcriptionId) {
         return repository.getByTranscription(transcriptionId);
     }
 

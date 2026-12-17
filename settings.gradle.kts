@@ -20,5 +20,5 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "Voice"
-include(":app")
- 
+include(":ui")
+include(":ui-preview")

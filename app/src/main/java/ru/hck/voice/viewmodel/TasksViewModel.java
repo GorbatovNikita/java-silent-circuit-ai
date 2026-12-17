@@ -27,7 +27,7 @@ public class TasksViewModel extends AndroidViewModel {
         return allTasks;
     }
 
-    public LiveData<List<Task>> getTasksByTranscription(long transcriptionId) {
+    public List<Task> getTasksByTranscription(long transcriptionId) {
         return repository.getTasksByTranscription(transcriptionId);
     }
 
